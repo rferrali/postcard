@@ -3,6 +3,7 @@ import email
 import imaplib
 import logging
 import re
+from collections.abc import Sequence
 from email import policy
 from typing import NamedTuple
 
@@ -29,10 +30,39 @@ ATTR_NOSELECT = "\\Noselect"
 GMAIL_CAPABILITY = "X-GM-EXT-1"
 
 
+# IMAP SEARCH criteria this session asks for. ALL is a mailbox's whole UID
+# inventory. The other two are how flags are read back on a server without
+# CONDSTORE: two round trips returning only the UIDs that hold each flag,
+# rather than a FLAGS fetch over every message in the folder.
+SEARCH_ALL = "ALL"
+SEARCH_UNSEEN = "UNSEEN"
+SEARCH_FLAGGED = "FLAGGED"
+
+# The header fields worth pulling: what the list, the threader and the contact
+# store read. Named once because two different fetches ask for them.
+HEADER_FIELDS = (
+    "(UID FLAGS BODY.PEEK[HEADER.FIELDS "
+    "(DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)])"
+)
+
+
 class MailboxInfo(NamedTuple):
     name: str
     delimiter: str  # "" when the server reports NIL: a flat namespace
     flags: str
+
+
+class SelectedMailbox(NamedTuple):
+    """What SELECT reported about the mailbox it just opened.
+
+    uid_validity is the incarnation the mailbox's UIDs belong to (RFC 3501
+    2.3.1.1). The server changes it precisely when it can no longer promise a
+    UID still means what it did, so a stored one is only comparable against
+    mail fetched under the same value. "" means the server didn't report it.
+    """
+
+    exists: int
+    uid_validity: str
 
 
 class FetchedHeader(NamedTuple):
@@ -183,8 +213,8 @@ class ImapSession:
             result.append(MailboxInfo(name, delimiter, flags_part))
         return result
 
-    def select(self, mailbox: str, is_readonly: bool = True) -> int:
-        """Open a mailbox; return how many messages it holds.
+    def select(self, mailbox: str, is_readonly: bool = True) -> SelectedMailbox:
+        """Open a mailbox; report how much it holds and which incarnation it is.
 
         is_readonly=True (the default) keeps us non-destructive and never marks
         mail as read. Flag/move actions open it writable.
@@ -194,7 +224,27 @@ class ImapSession:
         )
         if status != STATUS_OK:
             raise ImapError(f"could not open {mailbox}: {payload}")
-        return int(payload[0]) if payload and payload[0] else 0
+        exists = int(payload[0]) if payload and payload[0] else 0
+        return SelectedMailbox(exists, self._uid_validity())
+
+    def _uid_validity(self) -> str:
+        """The UIDVALIDITY of the mailbox just selected, "" if unreported.
+
+        imaplib files `* OK [UIDVALIDITY n]` under its response code, and
+        response() clears whatever it hands back -- so, exactly like COPYUID in
+        move(), this only means anything called straight after the SELECT that
+        produced it. A value we can't read comes back "", which every caller
+        treats as "don't know", never as "changed": throwing a folder's mail
+        away needs positive evidence, not a parse failure.
+        """
+        _status, payload = self._require_imap().response("UIDVALIDITY")
+        raw = payload[0] if payload else None
+        if isinstance(raw, bytes):
+            raw = raw.decode("ascii", "replace")
+        if not isinstance(raw, str):
+            return ""
+        value = raw.strip()
+        return value if value.isdigit() else ""
 
     def unseen_count(self, mailbox: str) -> int:
         """How many unread messages a mailbox holds.
@@ -248,10 +298,15 @@ class ImapSession:
         if status != STATUS_OK:
             raise ImapError(f"could not update flags on {uids}: {payload}")
 
-    def search_all_uids(self) -> set[str]:
-        """Return every UID in the currently selected mailbox."""
+    def search_uids(self, criterion: str = SEARCH_ALL) -> set[str]:
+        """The UIDs in the selected mailbox matching an IMAP SEARCH criterion.
+
+        Defaults to the whole inventory. UNSEEN and FLAGGED return just the
+        messages carrying that flag, which is how flag state is refreshed for a
+        folder too large to re-fetch FLAGS across.
+        """
         try:
-            status, payload = self._require_imap().uid("SEARCH", "ALL")
+            status, payload = self._require_imap().uid("SEARCH", criterion)
         except imaplib.IMAP4.error as error:
             raise ImapError(f"search failed: {error}") from error
 
@@ -322,16 +377,38 @@ class ImapSession:
         if end < 1:
             return []
         start = max(1, end - limit + 1)  # exists=1000,limit=50,offset=50 -> 901:950
-        status, payload = self._require_imap().fetch(
-            f"{start}:{end}",
-            # BODY.PEEK[...] = look at the header WITHOUT marking it \Seen.
-            "(UID FLAGS BODY.PEEK[HEADER.FIELDS "
-            "(DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)])",
+        # BODY.PEEK[...] = look at the header WITHOUT marking it \Seen.
+        status, payload = self._require_imap().fetch(f"{start}:{end}", HEADER_FIELDS)
+        if status != STATUS_OK:
+            raise ImapError(f"fetch failed: {payload}")
+        return self._parse_fetch(payload)
+
+    def fetch_headers_for_uids(self, uids: Sequence[str]) -> list[FetchedHeader]:
+        """Fetch headers for an explicit set of UIDs.
+
+        fetch_recent_headers addresses a window by sequence number, which is
+        fine for "the newest 50" but slides underneath a backfill: every
+        expunge renumbers the mailbox. Naming the messages themselves means a
+        batch fetches what it meant to no matter what arrived or left since the
+        inventory was taken.
+
+        The UID set goes on the command line, so batches have to stay small
+        enough to fit one -- a few hundred UIDs is some kilobytes, well inside
+        what servers accept, but this is not somewhere to pass a whole mailbox.
+        """
+        if not uids:
+            return []
+        status, payload = self._require_imap().uid(
+            "FETCH", ",".join(uids), HEADER_FIELDS
         )
         if status != STATUS_OK:
             raise ImapError(f"fetch failed: {payload}")
+        return self._parse_fetch(payload)
 
+    def _parse_fetch(self, payload: object) -> list[FetchedHeader]:
         messages: list[FetchedHeader] = []
+        if not isinstance(payload, (list, tuple)):
+            raise ImapError(f"fetch returned {type(payload).__name__}: {payload!r}")
         for item in payload:
             # imaplib hands each message back as a tuple of metadata bytes
             # followed by header bytes.  The stray ")" closing lines arrive as

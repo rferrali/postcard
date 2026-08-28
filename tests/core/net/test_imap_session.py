@@ -4,22 +4,47 @@ import ssl
 import pytest
 
 from postcard.core.net.auth import MECHANISM_XOAUTH2, Credential
-from postcard.core.net.imap_session import FetchedHeader, ImapError, ImapSession
+from postcard.core.net.imap_session import (
+    HEADER_FIELDS,
+    FetchedHeader,
+    ImapError,
+    ImapSession,
+)
 
 
 class FakeImap:
     def __init__(
-        self, search_reply=("OK", [b"4 9 20"]), fetch_reply=None, status_reply=None
+        self,
+        search_reply=("OK", [b"4 9 20"]),
+        fetch_reply=None,
+        status_reply=None,
+        select_reply=("OK", [b"5"]),
+        response_replies=None,
     ):
         self.calls = []
         self.welcome = b"fake imap"
         self._search_reply = search_reply
         self._fetch_reply = fetch_reply
         self._status_reply = status_reply
+        self._select_reply = select_reply
+        # Keyed by response code, as imaplib's response() is. Popped on read,
+        # because the real one clears what it hands back.
+        self._response_replies = dict(response_replies or {})
 
     def uid(self, *args):
         self.calls.append(args)
+        # UID FETCH and UID SEARCH come through the same method on imaplib.
+        if args and args[0].upper() == "FETCH" and self._fetch_reply is not None:
+            return self._fetch_reply
         return self._search_reply
+
+    def select(self, mailbox, readonly=True):
+        self.calls.append(("SELECT", mailbox, readonly))
+        return self._select_reply
+
+    def response(self, code):
+        self.calls.append(("RESPONSE", code))
+        return code, self._response_replies.pop(code, [None])
 
     def fetch(self, *args):
         self.calls.append(args)
@@ -79,11 +104,11 @@ def test_a_connection_that_does_not_answer_a_noop_is_not_alive(monkeypatch, noop
     assert connect(monkeypatch, imap).is_alive() is False
 
 
-def test_search_all_uids_uses_uid_search_all_and_returns_the_uids(monkeypatch):
+def test_search_uids_uses_uid_search_all_and_returns_the_uids(monkeypatch):
     imap = FakeImap()
     session = connect(monkeypatch, imap)
 
-    assert session.search_all_uids() == {"4", "9", "20"}
+    assert session.search_uids() == {"4", "9", "20"}
     assert imap.calls == [("SEARCH", "ALL")]
 
 
@@ -95,25 +120,25 @@ def test_search_all_uids_uses_uid_search_all_and_returns_the_uids(monkeypatch):
 def test_a_non_ok_status_says_the_search_failed(monkeypatch):
     session = connect(monkeypatch, FakeImap(search_reply=("NO", [b"nope"])))
     with pytest.raises(ImapError, match="search failed"):
-        session.search_all_uids()
+        session.search_uids()
 
 
 def test_a_non_list_payload_names_the_type_it_got(monkeypatch):
     session = connect(monkeypatch, FakeImap(search_reply=("OK", "4 9")))
     with pytest.raises(ImapError, match="search returned str, not a list"):
-        session.search_all_uids()
+        session.search_uids()
 
 
 def test_a_non_bytes_item_is_reported_as_such(monkeypatch):
     session = connect(monkeypatch, FakeImap(search_reply=("OK", [b"4", 9])))
     with pytest.raises(ImapError, match="non-bytes item"):
-        session.search_all_uids()
+        session.search_uids()
 
 
 def test_non_numeric_uids_are_listed(monkeypatch):
     session = connect(monkeypatch, FakeImap(search_reply=("OK", [b"4 bogus"])))
     with pytest.raises(ImapError, match=r"non-numeric UIDs: \['bogus'\]"):
-        session.search_all_uids()
+        session.search_uids()
 
 
 # --- unseen_count -----------------------------------------------------------
@@ -314,3 +339,126 @@ def test_connect_gives_starttls_a_verifying_context(monkeypatch):
 
     assert imap.calls[0][0] == "STARTTLS"
     _assert_verifies(imap.calls[0][1])
+
+
+# --- select and UIDVALIDITY -------------------------------------------------
+
+
+def test_select_reports_how_much_the_mailbox_holds(monkeypatch):
+    imap = FakeImap(select_reply=("OK", [b"1234"]))
+
+    assert connect(monkeypatch, imap).select("INBOX").exists == 1234
+
+
+def test_select_reports_the_mailbox_uid_validity(monkeypatch):
+    imap = FakeImap(response_replies={"UIDVALIDITY": [b"998877"]})
+
+    assert connect(monkeypatch, imap).select("INBOX").uid_validity == "998877"
+
+
+def test_select_defaults_to_read_only_so_mail_is_never_marked_seen(monkeypatch):
+    imap = FakeImap()
+
+    connect(monkeypatch, imap).select("INBOX")
+
+    assert ("SELECT", '"INBOX"', True) in imap.calls
+
+
+def test_selecting_writable_is_explicit(monkeypatch):
+    imap = FakeImap()
+
+    connect(monkeypatch, imap).select("INBOX", is_readonly=False)
+
+    assert ("SELECT", '"INBOX"', False) in imap.calls
+
+
+def test_a_mailbox_that_will_not_open_is_an_error(monkeypatch):
+    imap = FakeImap(select_reply=("NO", [b"no such mailbox"]))
+
+    with pytest.raises(ImapError, match="could not open Nope"):
+        connect(monkeypatch, imap).select("Nope")
+
+
+def test_an_empty_mailbox_selects_as_zero(monkeypatch):
+    imap = FakeImap(select_reply=("OK", [b""]))
+
+    assert connect(monkeypatch, imap).select("INBOX").exists == 0
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [None],  # the server never sent the response code
+        [b"not-a-number"],  # or sent something we cannot read
+        [b""],
+    ],
+)
+def test_an_unreadable_uid_validity_reads_as_unknown_not_as_changed(monkeypatch, reply):
+    # "" has to mean "don't know": throwing a folder's mail away needs positive
+    # evidence that the mailbox changed, never a failure to parse the reply.
+    imap = FakeImap(response_replies={"UIDVALIDITY": reply})
+
+    assert connect(monkeypatch, imap).select("INBOX").uid_validity == ""
+
+
+# --- search_uids ------------------------------------------------------------
+
+
+def test_search_uids_defaults_to_the_whole_inventory(monkeypatch):
+    imap = FakeImap()
+
+    connect(monkeypatch, imap).search_uids()
+
+    assert ("SEARCH", "ALL") in imap.calls
+
+
+@pytest.mark.parametrize("criterion", ["UNSEEN", "FLAGGED"])
+def test_search_uids_passes_a_flag_criterion_through(monkeypatch, criterion):
+    imap = FakeImap()
+
+    assert connect(monkeypatch, imap).search_uids(criterion) == {"4", "9", "20"}
+    assert ("SEARCH", criterion) in imap.calls
+
+
+# --- fetch_headers_for_uids -------------------------------------------------
+
+
+def test_fetch_headers_for_uids_asks_for_exactly_those_uids(monkeypatch):
+    reply = ("OK", [(b"1 (UID 42 FLAGS (\\Seen)", HEADER_BYTES), b")"])
+    imap = FakeImap(fetch_reply=reply)
+
+    (header,) = connect(monkeypatch, imap).fetch_headers_for_uids(["42", "40", "7"])
+
+    assert ("FETCH", "42,40,7", HEADER_FIELDS) in imap.calls
+    assert header.uid == "42"
+    assert header.subject == "Lunch"
+    assert header.seen is True
+
+
+def test_fetching_no_uids_does_not_go_to_the_server(monkeypatch):
+    # An empty UID set is not an empty command but a malformed one.
+    imap = FakeImap()
+
+    assert connect(monkeypatch, imap).fetch_headers_for_uids([]) == []
+    assert imap.calls == []
+
+
+def test_a_failed_uid_fetch_is_an_error(monkeypatch):
+    imap = FakeImap(fetch_reply=("NO", [b"server said no"]))
+
+    with pytest.raises(ImapError, match="fetch failed"):
+        connect(monkeypatch, imap).fetch_headers_for_uids(["1"])
+
+
+def test_both_fetches_ask_for_the_same_header_fields(monkeypatch):
+    # The threader and the list read these; a fetch that quietly asked for
+    # fewer would store rows that can never be threaded.
+    reply = ("OK", [(b"1 (UID 1 FLAGS ()", HEADER_BYTES)])
+    imap = FakeImap(fetch_reply=reply)
+    session = connect(monkeypatch, imap)
+
+    session.fetch_recent_headers(exists=1, limit=50)
+    session.fetch_headers_for_uids(["1"])
+
+    asked = [call[-1] for call in imap.calls if call[0] in ("1:1", "FETCH")]
+    assert asked == [HEADER_FIELDS, HEADER_FIELDS]

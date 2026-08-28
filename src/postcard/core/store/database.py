@@ -14,7 +14,7 @@ from ..models.account import (
 )
 from ..models.conversation import Conversation
 from ..models.email import Email
-from ..models.folder import Folder
+from ..models.folder import UNKNOWN_TOTAL, Folder
 from ..models.message_header import MessageHeader
 
 # Every column _email_from_row reads
@@ -86,6 +86,21 @@ MIGRATIONS = [
     # No backfill: empty already means "sign in as the email address", which is
     # what every account predating this column was doing.
     "ALTER TABLE accounts ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+    # What a full local mirror needs to resume and to stay honest.
+    #
+    # uid_validity is the server's "every UID you stored now means something
+    # else" signal. Holding 50 headers we refetch constantly, ignoring it was
+    # survivable; holding a folder in full, it is the difference between a
+    # cache and silent corruption.
+    #
+    # server_total starts at -1 so "not inventoried yet" stays distinguishable
+    # from "the server says this folder is empty" -- the progress line has to
+    # tell those apart to know whether it has a denominator at all.
+    """
+    ALTER TABLE folders ADD COLUMN uid_validity TEXT NOT NULL DEFAULT '';
+    ALTER TABLE folders ADD COLUMN is_backfilled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE folders ADD COLUMN server_total INTEGER NOT NULL DEFAULT -1;
+    """,
 ]
 
 
@@ -290,6 +305,9 @@ class Database:
             icon_name=row["icon_name"],
             parent_id=row["parent_id"],
             delimiter=row["delimiter"],
+            uid_validity=row["uid_validity"],
+            is_backfilled=bool(row["is_backfilled"]),
+            server_total=row["server_total"],
         )
 
     def folders_for_account(self, account_id: int) -> list[Folder]:
@@ -336,6 +354,49 @@ class Database:
         )
         self._conn.commit()
 
+    # --- the local mirror ---------------------------------------------------
+
+    def set_folder_inventory(
+        self, folder_id: int, uid_validity: str, server_total: int
+    ) -> None:
+        """Record what the server's last UID inventory said about a folder."""
+        self._conn.execute(
+            "UPDATE folders SET uid_validity = ?, server_total = ? WHERE id = ?",
+            (uid_validity, server_total, folder_id),
+        )
+        self._conn.commit()
+
+    def set_folder_backfilled(self, folder_id: int, is_backfilled: bool) -> None:
+        """Mark whether every message the server lists is stored locally.
+
+        Persisted rather than recomputed so the scheduler can skip a finished
+        folder without spending a round trip to discover it is finished.
+        """
+        self._conn.execute(
+            "UPDATE folders SET is_backfilled = ? WHERE id = ?",
+            (int(is_backfilled), folder_id),
+        )
+        self._conn.commit()
+
+    def reset_folder_mirror(self, folder_id: int, uid_validity: str) -> None:
+        """Throw away a folder's mail because its UIDVALIDITY changed.
+
+        Every stored server_id was issued under the old value and now points at
+        a different message (or none), so the rows cannot be repaired -- only
+        refetched. One transaction: a half-cleared folder would leave UIDs from
+        two incarnations side by side, which is the state this exists to avoid.
+        """
+        with self._conn:
+            self._conn.execute("DELETE FROM emails WHERE folder_id = ?", (folder_id,))
+            self._conn.execute(
+                """
+                UPDATE folders
+                SET uid_validity = ?, is_backfilled = 0, server_total = ?
+                WHERE id = ?
+                """,
+                (uid_validity, UNKNOWN_TOTAL, folder_id),
+            )
+
     def _delete_folder_tree(self, folder_id: int) -> None:
         # Deepest first, for the same FK reason as delete_account.
         children = self._conn.execute(
@@ -367,6 +428,30 @@ class Database:
             (folder_id,),
         ).fetchall()
         return [self._email_from_row(row) for row in rows]
+
+    def server_uids_in_folder(self, folder_id: int) -> set[str]:
+        """Every server UID stored for a folder.
+
+        Subtracted from the server's own inventory to decide what a backfill
+        still owes, so it runs once per batch on a folder that can hold tens of
+        thousands of rows. idx_emails_uid covers (folder_id, server_id), which
+        keeps this an index-only scan rather than a walk over the table --
+        where each row carries an inline slice of its raw_message blob.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT server_id FROM emails
+            WHERE folder_id = ? AND server_id IS NOT NULL AND server_id != ''
+            """,
+            (folder_id,),
+        ).fetchall()
+        return {row["server_id"] for row in rows}
+
+    def count_emails_in_folder(self, folder_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM emails WHERE folder_id = ?", (folder_id,)
+        ).fetchone()
+        return row["n"]
 
     def prune_stale_emails(self, folder_id: int, active_server_uids: set[str]) -> int:
         """Remove server-backed emails no longer present in the authoritative set."""

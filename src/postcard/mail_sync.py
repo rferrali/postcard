@@ -15,7 +15,11 @@ from gettext import gettext as _
 
 from .core.models.account import Account
 from .core.models.email import Email
-from .core.models.folder import Folder
+
+# FolderRole is re-exported for the same reason MessageHeader is: it lives in
+# core.models so core.backfill can order folders by it, but callers reach it
+# through mail_sync, which is where names are classified into one.
+from .core.models.folder import Folder, FolderRole
 
 # Re-exported: callers reach MessageHeader through mail_sync, which is where it
 # is built. It lives in core.models so core.store can accept one directly.
@@ -39,29 +43,19 @@ logger = logging.getLogger(__name__)
 # how many recent messages to pull per sync
 RECENT_LIMIT = 50
 
+# How many messages one backfill batch fetches. Deliberately larger than
+# RECENT_LIMIT: that one sizes what the user is waiting to see, this one sizes
+# bulk nobody is watching. At a few hundred bytes a header, 500 is a couple of
+# hundred kilobytes per round trip, and it turns a 50,000-message mailbox into
+# a hundred round trips instead of a thousand.
+BACKFILL_BATCH = 500
+
 # RFC 8058: the body is the whole request, and the server matches it verbatim.
 ONE_CLICK_BODY = b"List-Unsubscribe=One-Click"
 
 # Gmail nests its special folders under an unselectable "[Gmail]" container.
 # It isn't a real mailbox, so it's hidden and its children sit at the top level.
 NAMESPACE_ROOTS = ("[Gmail]", "[Google Mail]")
-
-
-class FolderRole(StrEnum):
-    """What a mailbox is for, inferred from its name by role_for_folder.
-
-    A StrEnum so it compares and persists as the plain lowercase string it
-    always was -- the database column and the icon table are unchanged.
-    """
-
-    INBOX = "inbox"
-    SENT = "sent"
-    DRAFTS = "drafts"
-    TRASH = "trash"
-    JUNK = "junk"
-    ARCHIVE = "archive"
-    STARRED = "starred"
-    OTHER = "other"
 
 
 # How servers spell each role, in the order role_for_folder tries them: the
@@ -99,6 +93,27 @@ class SyncResult:
     offset: int = 0  # how far back from the newest this fetch reached
     all_uids: set[str] | None = None  # authoritative UID snapshot for newest page
     unread_counts: dict[str, int] = field(default_factory=dict)  # by mailbox name
+    uid_validity: str = ""  # which incarnation of the mailbox these UIDs are from
+
+
+@dataclass(frozen=True)
+class FolderInventory:
+    """What the server says a mailbox currently holds."""
+
+    uid_validity: str
+    uids: set[str]
+
+    @property
+    def total(self) -> int:
+        return len(self.uids)
+
+
+@dataclass(frozen=True)
+class BackfillBatch:
+    """One batch of backfilled headers, with the incarnation they came from."""
+
+    uid_validity: str
+    messages: list[MessageHeader]
 
 
 @dataclass
@@ -128,7 +143,21 @@ class _Pooled:
     generation: int = 0
 
 
-_pool: dict[int, _Pooled] = {}
+class Pool(StrEnum):
+    """Which of an account's connections an operation runs on.
+
+    imaplib is not re-entrant and an operation holds its connection for its
+    whole run, so the mirror filling itself in would make every click queue
+    behind whichever batch was in flight. BACKFILL is a second connection for
+    exactly that traffic: bulk work the user is not waiting on.
+    """
+
+    FOREGROUND = "foreground"
+    BACKFILL = "backfill"
+
+
+# Keyed by (pool, account) so the two never hand each other a connection.
+_pool: dict[tuple[Pool, int], _Pooled] = {}
 _pool_lock = threading.Lock()
 
 
@@ -146,7 +175,9 @@ def _signed_in(account: Account, credential: Credential) -> ImapSession:
 
 
 @contextmanager
-def _pooled_session(account: Account, credential: Credential) -> Iterator[ImapSession]:
+def _pooled_session(
+    account: Account, credential: Credential, pool: Pool = Pool.FOREGROUND
+) -> Iterator[ImapSession]:
     """This account's IMAP connection, opened and signed in if it has none.
 
     A handshake plus a LOGIN per operation was most of the latency of a sync
@@ -155,7 +186,7 @@ def _pooled_session(account: Account, credential: Credential) -> Iterator[ImapSe
     it is busy opens its own rather than queueing behind a sync.
     """
     with _pool_lock:
-        entry = _pool.setdefault(account.id, _Pooled())
+        entry = _pool.setdefault((pool, account.id), _Pooled())
         generation = entry.generation
 
     is_pooled = entry.lock.acquire(blocking=False)
@@ -201,15 +232,18 @@ def _pooled_session(account: Account, credential: Credential) -> Iterator[ImapSe
 def close_sessions(account_id: int | None = None) -> None:
     """Drop pooled connections -- one account's, or every one.
 
+    Both pools: an account going away, or the app going offline, has to take
+    the backfill's connection with it as surely as the foreground one.
+
     Dropped rather than logged out: the caller is usually the main thread,
     where a LOGOUT to a server that stopped answering blocks for the socket
     timeout. The slot itself stays, so an operation already holding this
     account's connection keeps its lock and cannot open a second one beside it.
     """
     with _pool_lock:
-        ids = list(_pool) if account_id is None else [account_id]
-        for one in ids:
-            entry = _pool.get(one)
+        keys = [key for key in _pool if account_id is None or key[1] == account_id]
+        for key in keys:
+            entry = _pool.get(key)
             if entry is not None:
                 entry.session = None
                 entry.generation += 1
@@ -241,8 +275,9 @@ def fetch_mailbox(
     with _pooled_session(account, credential) as session:
         mailboxes = session.list_folders()
         target = folder or inbox_name([m.name for m in mailboxes])
-        exists = session.select(target)
-        all_uids = session.search_all_uids() if offset == 0 else None
+        selected = session.select(target)
+        exists = selected.exists
+        all_uids = session.search_uids() if offset == 0 else None
         raw = session.fetch_recent_headers(exists, limit, offset)
         should_count = should_count_unread and offset == 0
         counts = _unread_counts(session, mailboxes, target) if should_count else {}
@@ -257,6 +292,7 @@ def fetch_mailbox(
         offset=offset,
         all_uids=all_uids,
         unread_counts=counts,
+        uid_validity=selected.uid_validity,
     )
 
 
@@ -310,6 +346,40 @@ def _to_message_header(fetched: FetchedHeader) -> MessageHeader:
         addresses=getaddresses(
             [fetched.from_header, fetched.to_header, fetched.cc_header]
         ),
+    )
+
+
+def fetch_inventory(
+    account: Account, credential: Credential, folder_name: str
+) -> FolderInventory:
+    """Ask a mailbox what it currently holds, over the backfill connection.
+
+    One SEARCH answers both of the mirror's questions at once: what the
+    backfill still owes (this set minus what is stored) and which stored rows
+    the server no longer has (the reverse). The UIDVALIDITY comes from the same
+    SELECT, so the two can never be read out of step with each other.
+    """
+    with _pooled_session(account, credential, Pool.BACKFILL) as session:
+        selected = session.select(folder_name)
+        return FolderInventory(selected.uid_validity, session.search_uids())
+
+
+def fetch_backfill_batch(
+    account: Account, credential: Credential, folder_name: str, uids: Sequence[str]
+) -> BackfillBatch:
+    """Fetch headers for one batch of UIDs, over the backfill connection.
+
+    The UIDVALIDITY is read again rather than trusted from the inventory: a
+    mailbox that changed incarnation between batches would otherwise have this
+    batch's headers filed against UIDs that no longer mean anything, and the
+    caller has no other way to notice.
+    """
+    with _pooled_session(account, credential, Pool.BACKFILL) as session:
+        selected = session.select(folder_name)
+        raw = session.fetch_headers_for_uids(uids)
+    return BackfillBatch(
+        uid_validity=selected.uid_validity,
+        messages=[_to_message_header(fetched) for fetched in raw],
     )
 
 

@@ -3,6 +3,7 @@ from datetime import datetime
 import pytest
 
 from postcard.core.models.email import Email
+from postcard.core.models.folder import UNKNOWN_TOTAL
 from postcard.core.models.message_header import MessageHeader
 from postcard.core.store.database import (
     Database,
@@ -604,3 +605,92 @@ def test_a_later_sighting_fills_in_a_missing_name(db):
 def test_save_contacts_skips_entries_with_no_address(db):
     db.save_contacts([("Nobody", "")])
     assert db.contact_addresses() == []
+
+
+# --- the local mirror -------------------------------------------------------
+
+
+def test_a_new_folder_starts_with_nothing_known_about_the_server(db, folder):
+    stored = db.folders_for_account(folder.account_id)[0]
+
+    assert stored.uid_validity == ""
+    assert stored.is_backfilled is False
+    assert stored.server_total == UNKNOWN_TOTAL
+
+
+def test_an_inventory_is_stored_and_read_back(db, folder):
+    db.set_folder_inventory(folder.id, uid_validity="9911", server_total=4200)
+
+    stored = db.folders_for_account(folder.account_id)[0]
+    assert stored.uid_validity == "9911"
+    assert stored.server_total == 4200
+
+
+def test_a_folder_can_be_marked_finished_and_unfinished(db, folder):
+    db.set_folder_backfilled(folder.id, True)
+    assert db.folders_for_account(folder.account_id)[0].is_backfilled is True
+
+    db.set_folder_backfilled(folder.id, False)
+    assert db.folders_for_account(folder.account_id)[0].is_backfilled is False
+
+
+def test_the_stored_uid_set_is_what_the_backfill_subtracts_from(db, folder):
+    for uid in ("7", "9", "20"):
+        incoming(db, folder.id, uid)
+
+    assert db.server_uids_in_folder(folder.id) == {"7", "9", "20"}
+
+
+def test_a_locally_saved_message_has_no_uid_to_report(db, folder):
+    # A Sent copy saved before the server confirmed it. It is stored, but it is
+    # not something the backfill owes, so it must not look like a fetched UID.
+    db.save_email(
+        folder_id=folder.id,
+        server_id=None,
+        sender="Me",
+        subject="Draft",
+        preview="",
+        date="2026-07-16T10:00:00+00:00",
+        is_unread=False,
+    )
+
+    assert db.server_uids_in_folder(folder.id) == set()
+    assert db.count_emails_in_folder(folder.id) == 1
+
+
+def test_counting_a_folder_counts_every_row_uid_or_not(db, folder):
+    incoming(db, folder.id, "1")
+    incoming(db, folder.id, "2")
+
+    assert db.count_emails_in_folder(folder.id) == 2
+
+
+def test_an_empty_folder_counts_zero(db, folder):
+    assert db.count_emails_in_folder(folder.id) == 0
+    assert db.server_uids_in_folder(folder.id) == set()
+
+
+def test_a_changed_incarnation_throws_the_folder_s_mail_away(db, folder):
+    incoming(db, folder.id, "7")
+    db.set_folder_inventory(folder.id, uid_validity="1", server_total=1)
+    db.set_folder_backfilled(folder.id, True)
+
+    db.reset_folder_mirror(folder.id, uid_validity="2")
+
+    # Every stored UID was issued under the old value, so none of them survive.
+    assert db.count_emails_in_folder(folder.id) == 0
+    stored = db.folders_for_account(folder.account_id)[0]
+    assert stored.uid_validity == "2"
+    assert stored.is_backfilled is False
+    assert stored.server_total == UNKNOWN_TOTAL
+
+
+def test_resetting_one_folder_leaves_another_alone(db, folder):
+    other = db.get_or_create_folder(folder.account_id, "Archive")
+    incoming(db, folder.id, "7")
+    incoming(db, other.id, "7")
+
+    db.reset_folder_mirror(folder.id, uid_validity="2")
+
+    assert db.count_emails_in_folder(folder.id) == 0
+    assert db.count_emails_in_folder(other.id) == 1

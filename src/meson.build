@@ -57,6 +57,7 @@ postcard_core_sources = [
   'postcard/core/goa.py',
   'postcard/core/autostart.py',
   'postcard/core/avatars.py',
+  'postcard/core/backfill.py',
   'postcard/core/compose.py',
   'postcard/core/providers.py',
   'postcard/core/threader.py',

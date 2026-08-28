@@ -10,9 +10,11 @@ from postcard.core.net.auth import Credential
 from postcard.core.net.imap_session import (
     FLAG_SEEN,
     GMAIL_CAPABILITY,
+    SEARCH_ALL,
     FetchedHeader,
     ImapError,
     MailboxInfo,
+    SelectedMailbox,
 )
 from postcard.core.store.database import Database
 from postcard.mail_sync import (
@@ -285,12 +287,15 @@ class FakeImapSession:
         return type(self).mailboxes
 
     def select(self, mailbox, is_readonly=True):
-        return 0
+        return SelectedMailbox(0, "1")
 
-    def search_all_uids(self):
+    def search_uids(self, criterion=SEARCH_ALL):
         return set()
 
     def fetch_recent_headers(self, exists, limit, offset):
+        return []
+
+    def fetch_headers_for_uids(self, uids):
         return []
 
     def logout(self):
@@ -318,7 +323,7 @@ def test_fetch_mailbox_returns_an_authoritative_uid_snapshot_only_for_newest_pag
     class SearchingImapSession(FakeImapSession):
         searches = 0
 
-        def search_all_uids(self):
+        def search_uids(self, criterion=SEARCH_ALL):
             type(self).searches += 1
             return snapshot
 
@@ -711,7 +716,7 @@ class CountingSession(FakeImapSession):
     def select(self, mailbox, is_readonly=True):
         if type(self).select_fails:
             raise ImapError("could not open INBOX")
-        return 0
+        return SelectedMailbox(0, "1")
 
     def move(self, uid, destination):
         if type(self).move_fails:
@@ -796,7 +801,7 @@ def test_a_connection_that_cannot_sign_in_is_logged_out(pooled):
 
 def test_an_operation_arriving_while_the_connection_is_busy_opens_its_own(pooled):
     fetch_mailbox(account(), CREDENTIAL)
-    entry = mail_sync._pool[account().id]
+    entry = mail_sync._pool[(mail_sync.Pool.FOREGROUND, account().id)]
 
     with entry.lock:  # as another operation mid-command would hold it
         fetch_mailbox(account(), CREDENTIAL)
@@ -821,7 +826,7 @@ def test_removing_an_account_mid_operation_does_not_pool_the_connection(
     class ClosingSession(CountingSession):
         logouts = 0
 
-        def search_all_uids(self):
+        def search_uids(self, criterion=SEARCH_ALL):
             mail_sync.close_sessions(account().id)
             return set()
 
@@ -829,5 +834,137 @@ def test_removing_an_account_mid_operation_does_not_pool_the_connection(
 
     fetch_mailbox(account(), CREDENTIAL)
 
-    assert mail_sync._pool[account().id].session is None
+    assert mail_sync._pool[(mail_sync.Pool.FOREGROUND, account().id)].session is None
     assert ClosingSession.logouts == 1
+
+
+# --- the backfill transport -------------------------------------------------
+
+
+class InventoryingSession(FakeImapSession):
+    """An IMAP server with a fixed UID inventory and header replies."""
+
+    uids: set[str] = set()
+    uid_validity = "42"
+    fetched: list = []
+    selected: list[str] = []
+
+    def select(self, mailbox, is_readonly=True):
+        type(self).selected.append(mailbox)
+        return SelectedMailbox(len(type(self).uids), type(self).uid_validity)
+
+    def search_uids(self, criterion=SEARCH_ALL):
+        return set(type(self).uids)
+
+    def fetch_headers_for_uids(self, uids):
+        type(self).fetched.append(list(uids))
+        return [
+            FetchedHeader(
+                uid=uid,
+                from_header="Ada <ada@example.com>",
+                to_header="",
+                cc_header="",
+                subject=f"message {uid}",
+                date="Thu, 16 Jul 2026 10:00:00 +0000",
+                message_id=f"<{uid}@example.com>",
+                in_reply_to="",
+                references="",
+                seen=False,
+                flagged=False,
+            )
+            for uid in uids
+        ]
+
+
+@pytest.fixture
+def inventoried(monkeypatch):
+    InventoryingSession.uids = {"1", "2", "3"}
+    InventoryingSession.uid_validity = "42"
+    InventoryingSession.fetched = []
+    InventoryingSession.selected = []
+    monkeypatch.setattr(mail_sync, "ImapSession", InventoryingSession)
+    return InventoryingSession
+
+
+def test_an_inventory_reports_the_uid_set_and_the_incarnation(inventoried):
+    found = mail_sync.fetch_inventory(account(), CREDENTIAL, "INBOX")
+
+    assert found.uids == {"1", "2", "3"}
+    assert found.uid_validity == "42"
+    assert found.total == 3
+
+
+def test_an_inventory_selects_the_folder_it_was_asked_about(inventoried):
+    mail_sync.fetch_inventory(account(), CREDENTIAL, "Archive")
+
+    assert inventoried.selected == ["Archive"]
+
+
+def test_a_backfill_batch_fetches_exactly_the_uids_it_was_given(inventoried):
+    batch = mail_sync.fetch_backfill_batch(account(), CREDENTIAL, "INBOX", ["3", "1"])
+
+    assert inventoried.fetched == [["3", "1"]]
+    assert [message.uid for message in batch.messages] == ["3", "1"]
+    assert batch.messages[0].subject == "message 3"
+
+
+def test_a_backfill_batch_reports_the_incarnation_it_was_fetched_under(inventoried):
+    # Read again rather than trusted from the inventory: a mailbox that changed
+    # between batches would otherwise file headers against meaningless UIDs.
+    inventoried.uid_validity = "999"
+
+    batch = mail_sync.fetch_backfill_batch(account(), CREDENTIAL, "INBOX", ["1"])
+
+    assert batch.uid_validity == "999"
+
+
+def test_a_backfill_batch_returns_display_ready_headers(inventoried):
+    batch = mail_sync.fetch_backfill_batch(account(), CREDENTIAL, "INBOX", ["1"])
+
+    # _to_message_header's shape: the sender is a display name, the date is a
+    # timestamp, and \Seen has been inverted into is_unread.
+    (message,) = batch.messages
+    assert message.sender == "Ada"
+    assert message.date == "2026-07-16T10:00:00+00:00"
+    assert message.is_unread is True
+
+
+def test_the_backfill_runs_on_its_own_connection(pooled):
+    # imaplib is not re-entrant and an operation holds its connection for its
+    # whole run, so sharing one would put every click behind a batch in flight.
+    fetch_mailbox(account(), CREDENTIAL)
+    mail_sync.fetch_inventory(account(), CREDENTIAL, "INBOX")
+
+    assert pooled.connects == 2
+    assert (mail_sync.Pool.FOREGROUND, account().id) in mail_sync._pool
+    assert (mail_sync.Pool.BACKFILL, account().id) in mail_sync._pool
+
+
+def test_the_backfill_connection_is_reused_between_batches(pooled):
+    mail_sync.fetch_inventory(account(), CREDENTIAL, "INBOX")
+    mail_sync.fetch_backfill_batch(account(), CREDENTIAL, "INBOX", ["1"])
+
+    assert pooled.connects == 1
+
+
+def test_dropping_an_account_takes_its_backfill_connection_too(pooled):
+    fetch_mailbox(account(), CREDENTIAL)
+    mail_sync.fetch_inventory(account(), CREDENTIAL, "INBOX")
+
+    mail_sync.close_sessions(account().id)
+
+    for pool in (mail_sync.Pool.FOREGROUND, mail_sync.Pool.BACKFILL):
+        assert mail_sync._pool[(pool, account().id)].session is None
+
+
+def test_going_offline_drops_every_pool(pooled):
+    fetch_mailbox(account(), CREDENTIAL)
+    mail_sync.fetch_inventory(account(), CREDENTIAL, "INBOX")
+
+    mail_sync.close_sessions()
+
+    assert all(entry.session is None for entry in mail_sync._pool.values())
+
+
+def test_a_sync_reports_which_incarnation_of_the_mailbox_it_read(inventoried):
+    assert fetch_mailbox(account(), CREDENTIAL).uid_validity == "42"
