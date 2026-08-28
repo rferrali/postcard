@@ -722,3 +722,93 @@ def test_folders_nobody_asked_about_do_not_count(db, folder):
 
 def test_asking_about_no_folders_is_not_an_error(db):
     assert db.has_unfilled_folders([]) is False
+
+
+# --- flag revalidation ------------------------------------------------------
+
+
+def _flags(db, folder_id):
+    return {
+        mail.server_id: (mail.is_unread, mail.is_starred)
+        for mail in db.emails_in_folder(folder_id)
+    }
+
+
+def test_a_message_read_elsewhere_is_marked_read_here(db, folder):
+    incoming(db, folder.id, "1", is_unread=True)
+
+    db.apply_flag_sets(folder.id, unseen_uids=set(), flagged_uids=set())
+
+    assert _flags(db, folder.id)["1"] == (False, False)
+
+
+def test_a_message_marked_unread_elsewhere_comes_back_unread(db, folder):
+    incoming(db, folder.id, "1", is_unread=False)
+
+    db.apply_flag_sets(folder.id, unseen_uids={"1"}, flagged_uids=set())
+
+    assert _flags(db, folder.id)["1"] == (True, False)
+
+
+def test_starring_elsewhere_is_picked_up_in_both_directions(db, folder):
+    incoming(db, folder.id, "1", is_starred=False)
+    incoming(db, folder.id, "2", is_starred=True)
+
+    db.apply_flag_sets(folder.id, unseen_uids=set(), flagged_uids={"1"})
+
+    flags = _flags(db, folder.id)
+    assert flags["1"][1] is True
+    assert flags["2"][1] is False
+
+
+def test_absence_from_the_flag_set_is_what_clears_a_flag(db, folder):
+    # The whole point of reading flags as UID sets: a message the server did
+    # not list is read, not unknown. Getting this backwards would leave every
+    # message ever marked unread stuck that way.
+    incoming(db, folder.id, "1", is_unread=True)
+    incoming(db, folder.id, "2", is_unread=True)
+
+    db.apply_flag_sets(folder.id, unseen_uids={"2"}, flagged_uids=set())
+
+    assert _flags(db, folder.id)["1"][0] is False
+    assert _flags(db, folder.id)["2"][0] is True
+
+
+def test_only_rows_that_disagree_are_written(db, folder):
+    incoming(db, folder.id, "1", is_unread=True, is_starred=False)
+    incoming(db, folder.id, "2", is_unread=False, is_starred=True)
+
+    # Already matching: a folder of fifteen thousand is re-checked on every
+    # poll, and rewriting all of it each time would churn the FTS triggers.
+    assert db.apply_flag_sets(folder.id, {"1"}, {"2"}) == 0
+    # One message read elsewhere, nothing else moved.
+    assert db.apply_flag_sets(folder.id, set(), {"2"}) == 1
+
+
+def test_another_folder_is_left_alone(db, folder):
+    other = db.get_or_create_folder(folder.account_id, "Archive")
+    incoming(db, folder.id, "1", is_unread=True)
+    incoming(db, other.id, "1", is_unread=True)
+
+    db.apply_flag_sets(folder.id, unseen_uids=set(), flagged_uids=set())
+
+    assert _flags(db, other.id)["1"][0] is True
+
+
+def test_a_locally_saved_message_keeps_its_flags(db, folder):
+    # It has no UID, so it is in no SEARCH result -- but it is not "read
+    # elsewhere", it simply is not the server's to report on yet.
+    db.save_email(
+        folder_id=folder.id,
+        server_id=None,
+        sender="Me",
+        subject="Draft",
+        preview="",
+        date="2026-07-16T10:00:00+00:00",
+        is_unread=True,
+    )
+
+    db.apply_flag_sets(folder.id, unseen_uids=set(), flagged_uids=set())
+
+    (mail,) = db.emails_in_folder(folder.id)
+    assert mail.is_unread is True

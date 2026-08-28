@@ -36,6 +36,13 @@ FOLDER_SYNC_COOLDOWN_SECONDS = 60
 
 SECONDS_PER_MINUTE = 60
 
+# How long a folder we have mirrored in full stays trusted before the backfill
+# looks at it again. Re-running the inventory is the whole of revalidation --
+# it prunes what the server dropped and queues what it gained -- so this is the
+# cadence for the folders nobody is looking at. The one on screen is covered by
+# the ordinary sync on every poll, which is far more often than this.
+FOLDER_REVALIDATE_SECONDS = 30 * 60
+
 # Negative so it can never collide with a SQLite rowid.
 ALL_INBOXES_ID = -1
 

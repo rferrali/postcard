@@ -36,6 +36,7 @@ from .message_view import LoadCallback, MessageView
 from .online_accounts_dialog import PostcardOnlineAccountsDialog
 from .window_types import (
     ALL_INBOXES_ID,
+    FOLDER_REVALIDATE_SECONDS,
     FOLDER_SYNC_COOLDOWN_SECONDS,
     LIST_REFRESH_COALESCE_MS,
     MAIL_ACTIONS,
@@ -275,10 +276,17 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         # Accounts with a backfill step in flight. One at a time per account,
         # so a step and the one that follows it can never overlap.
         self._backfilling_account_ids: set[int] = set()
-        # Pending coalesced list rebuild, 0 when none is scheduled.
+        # Pending coalesced refresh, 0 when none is scheduled, and whether it
+        # has to rebuild the conversation list or only the sidebar badges.
         self._list_refresh_id: int = 0
+        self._is_list_refresh_needed: bool = False
         # When each folder was last synced, so revisiting one doesn't refetch.
         self._folder_sync_times: dict[int, float] = {}
+        # When each folder was last inventoried. A filled folder falls due
+        # again after a while, which is the whole of revalidation: re-running
+        # the inventory prunes what the server dropped and queues what it
+        # gained, so there is no second code path for staying in sync.
+        self._folder_check_times: dict[int, float] = {}
         # Unread counts the server last reported for the folders we don't
         # fetch, keyed by folder id.
         self._remote_unread_counts: dict[int, int] = {}
@@ -1590,6 +1598,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         live_ids = {folder.id for folder in folders} | {ALL_INBOXES_ID}
         for cache in (
             self._inventories,
+            self._folder_check_times,
             self._folder_sync_times,
             self._remote_unread_counts,
         ):
@@ -1672,8 +1681,13 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         vadjustment = self.conversation_scroller.get_vadjustment()
         scroll_position = vadjustment.get_value() if vadjustment else 0.0
 
+        # Every selected conversation, not only the one being read. The mirror
+        # refreshes this list while it fills, and restoring just keep_id would
+        # collapse a multi-selection on every tick -- keep_id is None whenever
+        # more than one row is selected, so it would clear the lot.
+        selected_ids = {item.id for item in self._selected_conversations()}
         matches = self._matching_conversations(keep_id)
-        self._replace_conversations(matches, keep_id)
+        self._replace_conversations(matches, keep_id, selected_ids)
         self._show_list_or_placeholder()
         self._update_reader()
         self._restore_scroll(vadjustment, scroll_position)
@@ -1696,30 +1710,33 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         return [item for item in matches if item.is_unread or item.id == keep_id]
 
     def _replace_conversations(
-        self, matches: list[Conversation], keep_id: int | None
+        self,
+        matches: list[Conversation],
+        keep_id: int | None,
+        selected_ids: set[int] | None = None,
     ) -> None:
-        """Swap in the new list, keeping keep_id selected if it survived.
+        """Swap in the new list, keeping whatever was selected that survived.
 
-        MultiSelection tracks positions while keep_id tracks the conversation
-        itself, so the selection is cleared before the store is spliced and
+        MultiSelection tracks positions while these ids track the conversations
+        themselves, so the selection is cleared before the store is spliced and
         restored by identity afterwards. _selection_update_in_progress holds off
         the reader until both halves are done.
         """
-        target = -1
+        restore = set(selected_ids or ())
         if keep_id is not None:
-            target = next(
-                (i for i, item in enumerate(matches) if item.id == keep_id), -1
-            )
+            restore.add(keep_id)
 
         store = self._conversation_store
         self._selection_update_in_progress = True
         try:
             self._selection.unselect_all()
             store.splice(0, store.get_n_items(), matches)
-            if target >= 0:
-                self._selection.select_item(target, True)
-            else:
-                self._selection.unselect_all()
+            self._selection.unselect_all()
+            for index, item in enumerate(matches):
+                if item.id in restore:
+                    # Never unselect_rest: this is rebuilding a selection of
+                    # several, one position at a time.
+                    self._selection.select_item(index, False)
         finally:
             self._selection_update_in_progress = False
 
@@ -2493,6 +2510,11 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             added = self._db.save_incoming_email(target.id, message)
             if added and message.is_unread:
                 new_messages.append(message)
+        # The server's word on what has been read and starred elsewhere. Only
+        # the newest RECENT_LIMIT come back in the fetch above, so without this
+        # a mirrored folder keeps whatever flags it was first stored with.
+        if result.unseen_uids is not None and result.flagged_uids is not None:
+            self._db.apply_flag_sets(target.id, result.unseen_uids, result.flagged_uids)
         if result.all_uids is not None:
             self._db.prune_stale_emails(target.id, result.all_uids)
             # Do this after filtering the fetched headers: an older snapshot
@@ -2697,16 +2719,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
     # which UIDs, whether there is anything left to do -- has to be made here.
     def _start_backfill(self, account: Account) -> None:
         """Take the next step of this account's backfill, if it has one."""
-        if not self._is_online or self._is_stale(account):
-            return
-        # One step at a time per account: the step decides what the next one
-        # fetches, so two in flight would both fetch what the other is storing.
-        if account.id in self._backfilling_account_ids:
-            return
-        # Never beside a foreground sync for the same account. That sync prunes
-        # against a UID snapshot taken before this batch would land, and would
-        # delete what the batch just wrote. _on_sync_done hands the turn back.
-        if account.id in self._syncing_account_ids:
+        if not self._may_backfill(account):
             return
 
         # Folders that turn out to be finished are settled here rather than in
@@ -2730,6 +2743,24 @@ class PostcardMainWindow(Adw.ApplicationWindow):
                 return
             self._finish_backfill_folder(state)
 
+    def _may_backfill(self, account: Account) -> bool:
+        """Whether the mirror may take a step for this account right now."""
+        if not self._is_online or self._is_stale(account):
+            return False
+        # One step at a time per account: a step decides what the next one
+        # fetches, so two in flight would each fetch what the other is storing.
+        if account.id in self._backfilling_account_ids:
+            return False
+        # Never beside a foreground sync for the same account. That sync prunes
+        # against a UID snapshot taken before this batch would land, and would
+        # delete what the batch just wrote. _on_sync_done hands the turn back.
+        if account.id in self._syncing_account_ids:
+            return False
+        # Nobody asked for this, so it can wait for a connection nobody is
+        # paying by the megabyte for. Ordinary syncing carries on either way:
+        # the newest mail is worth a tethered connection, the archive is not.
+        return not self._network.get_network_metered()
+
     def _backfill_states(self, account: Account) -> list[backfill.FolderState]:
         """Every folder of an account, as the scheduler wants to see it.
 
@@ -2744,11 +2775,23 @@ class PostcardMainWindow(Adw.ApplicationWindow):
                 account_id=folder.account_id,
                 name=folder.name,
                 role=mail_sync.role_for_folder(folder.name),
-                is_backfilled=folder.is_backfilled,
+                is_backfilled=folder.is_backfilled and not self._is_due(folder.id),
             )
             for folder in self._db.folders_for_account(account.id)
             if folder.name != mail_sync.OUTBOX_FOLDER
         ]
+
+    def _is_due(self, folder_id: int) -> bool:
+        """Whether a folder we have filled is old enough to look at again.
+
+        The folder on screen is revalidated by the ordinary sync on every poll,
+        so this is the cadence for the fifty-odd nobody is looking at: rare,
+        staggered by whenever each one happened to finish, and one SEARCH each.
+        """
+        checked_at = self._folder_check_times.get(folder_id)
+        if checked_at is None:
+            return True
+        return time.monotonic() - checked_at >= FOLDER_REVALIDATE_SECONDS
 
     def _view_folder_ids(self) -> set[int]:
         return {folder.id for folder in self._view_folders()}
@@ -2848,12 +2891,13 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             folder.id, inventory.uid_validity, inventory.total
         )
         self._inventories[folder.id] = inventory.uids
+        self._folder_check_times[folder.id] = time.monotonic()
         # Not while a move is still settling: the tombstoned UIDs are ones we
         # have already removed locally and are waiting on the server to lose,
         # and _confirm_move_tombstones is the thing that decides they are gone.
         if not any(held == folder.id for held, _ in self._move_tombstones):
             self._db.prune_stale_emails(folder.id, inventory.uids)
-        self._schedule_list_refresh()
+        self._schedule_list_refresh(folder.id)
 
     def _store_backfill_batch(
         self, folder: Folder, batch: mail_sync.BackfillBatch
@@ -2875,7 +2919,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             [address for message in batch.messages for address in message.addresses]
         )
         # Threading is deliberately not run here -- see _finish_backfill_folder.
-        self._schedule_list_refresh()
+        self._schedule_list_refresh(folder.id)
 
     def _finish_backfill_folder(self, state: backfill.FolderState) -> None:
         """Every message the server lists for this folder is now stored."""
@@ -2889,7 +2933,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         # list -- at worst two threads that belong together show separately
         # until this runs.
         self._db.reassign_conversations(state.folder_id)
-        self._schedule_list_refresh()
+        self._schedule_list_refresh(state.folder_id)
         logger.debug("filled in %s", state.name)
 
     def _reset_if_reissued(self, folder: Folder, uid_validity: str) -> bool:
@@ -2918,7 +2962,17 @@ class PostcardMainWindow(Adw.ApplicationWindow):
     # whole conversation list, so they are coalesced onto one timer rather than
     # run per batch -- otherwise the list fights the user's scrolling for as
     # long as the mirror takes to fill.
-    def _schedule_list_refresh(self) -> None:
+    def _schedule_list_refresh(self, folder_id: int) -> None:
+        """Ask for a coalesced update after the mirror changed a folder.
+
+        The conversation list is only rebuilt when the folder is one being
+        shown. Filling in Archive while the user reads the inbox changes
+        nothing they can see, and splicing the store anyway would cost them
+        their scroll position and their selection for no visible gain. The
+        sidebar badges still refresh either way -- those are what change.
+        """
+        if folder_id in self._view_folder_ids():
+            self._is_list_refresh_needed = True
         if self._list_refresh_id:
             return
         self._list_refresh_id = GLib.timeout_add(
@@ -2927,9 +2981,12 @@ class PostcardMainWindow(Adw.ApplicationWindow):
 
     def _on_list_refresh_due(self) -> bool:
         self._list_refresh_id = 0
-        if self._current_folder is None:
-            return False
-        selected = self._selected_conversation()
+        is_list_stale, self._is_list_refresh_needed = (
+            self._is_list_refresh_needed,
+            False,
+        )
         self._reload_folders()
-        self._refresh_conversations(keep_id=selected.id if selected else None)
+        if is_list_stale and self._current_folder is not None:
+            selected = self._selected_conversation()
+            self._refresh_conversations(keep_id=selected.id if selected else None)
         return False

@@ -28,6 +28,8 @@ from .core.net.auth import Credential
 from .core.net.imap_session import (
     ATTR_NOSELECT,
     GMAIL_CAPABILITY,
+    SEARCH_FLAGGED,
+    SEARCH_UNSEEN,
     FetchedHeader,
     ImapError,
     ImapSession,
@@ -90,8 +92,11 @@ class SyncResult:
     messages: list[MessageHeader] = field(default_factory=list)
     folder: str = INBOX_MAILBOX
     exists: int = 0  # total messages in the selected mailbox
-    offset: int = 0  # how far back from the newest this fetch reached
-    all_uids: set[str] | None = None  # authoritative UID snapshot for newest page
+    all_uids: set[str] | None = None  # every UID the mailbox still holds
+    # Which of them the server has flagged. Only meaningful together with
+    # all_uids: a UID absent from these is read/unstarred, not unknown.
+    unseen_uids: set[str] | None = None
+    flagged_uids: set[str] | None = None
     unread_counts: dict[str, int] = field(default_factory=dict)  # by mailbox name
     uid_validity: str = ""  # which incarnation of the mailbox these UIDs are from
 
@@ -261,26 +266,33 @@ def fetch_mailbox(
     credential: Credential,
     folder: str | None = None,
     limit: int = RECENT_LIMIT,
-    offset: int = 0,
     should_count_unread: bool = True,
 ) -> SyncResult:
     """Return the folder list + recent headers, over this account's connection.
 
     `folder` selects which mailbox to pull headers from; None means the inbox.
-    `offset` pages backwards: 0 is the newest `limit`, `limit` is the page
-    before that (used to load older mail on scroll).
     `should_count_unread` refreshes the badges of the folders this sync isn't
     fetching, which costs a STATUS round trip each -- see _unread_counts.
+
+    The three SEARCHes are what keeps a mirrored folder honest without
+    CONDSTORE, which this server does not offer: one says which messages still
+    exist, the other two say which are unread and which are starred. Asking for
+    the UIDs carrying a flag is two round trips and a few kilobytes, where
+    re-fetching FLAGS across a folder of fifteen thousand messages is megabytes
+    -- and only the newest `limit` of them come back in the fetch below.
     """
     with _pooled_session(account, credential) as session:
         mailboxes = session.list_folders()
         target = folder or inbox_name([m.name for m in mailboxes])
         selected = session.select(target)
         exists = selected.exists
-        all_uids = session.search_uids() if offset == 0 else None
-        raw = session.fetch_recent_headers(exists, limit, offset)
-        should_count = should_count_unread and offset == 0
-        counts = _unread_counts(session, mailboxes, target) if should_count else {}
+        all_uids = session.search_uids()
+        unseen_uids = session.search_uids(SEARCH_UNSEEN)
+        flagged_uids = session.search_uids(SEARCH_FLAGGED)
+        raw = session.fetch_recent_headers(exists, limit)
+        counts = (
+            _unread_counts(session, mailboxes, target) if should_count_unread else {}
+        )
 
     messages = [_to_message_header(fetched) for fetched in raw]
 
@@ -289,8 +301,9 @@ def fetch_mailbox(
         messages=messages,
         folder=target,
         exists=exists,
-        offset=offset,
         all_uids=all_uids,
+        unseen_uids=unseen_uids,
+        flagged_uids=flagged_uids,
         unread_counts=counts,
         uid_validity=selected.uid_validity,
     )

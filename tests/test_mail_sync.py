@@ -11,6 +11,8 @@ from postcard.core.net.imap_session import (
     FLAG_SEEN,
     GMAIL_CAPABILITY,
     SEARCH_ALL,
+    SEARCH_FLAGGED,
+    SEARCH_UNSEEN,
     FetchedHeader,
     ImapError,
     MailboxInfo,
@@ -292,7 +294,7 @@ class FakeImapSession:
     def search_uids(self, criterion=SEARCH_ALL):
         return set()
 
-    def fetch_recent_headers(self, exists, limit, offset):
+    def fetch_recent_headers(self, exists, limit, offset=0):
         return []
 
     def fetch_headers_for_uids(self, uids):
@@ -307,33 +309,39 @@ def mailboxes(*names: str) -> list[MailboxInfo]:
     return [MailboxInfo(name, "/", "") for name in names]
 
 
-@pytest.mark.parametrize(
-    ("offset", "snapshot", "search_calls"),
-    [
-        (0, {"4", "9"}, 1),
-        (0, set(), 1),
-        (50, None, 0),
-    ],
-)
-def test_fetch_mailbox_returns_an_authoritative_uid_snapshot_only_for_newest_page(
-    monkeypatch, offset, snapshot, search_calls
-):
-    # Declared here rather than beside the others: each parametrization needs
-    # its own `snapshot` and a counter starting at zero.
+def test_a_sync_searches_for_the_inventory_and_for_each_flag(monkeypatch):
+    """One SEARCH says what still exists, two more say what carries a flag.
+
+    This is what replaces CONDSTORE, which the server does not offer: the UIDs
+    holding a flag describe a folder of any size in two round trips, where
+    re-fetching FLAGS across it would be megabytes.
+    """
+
     class SearchingImapSession(FakeImapSession):
-        searches = 0
+        asked: list[str] = []
 
         def search_uids(self, criterion=SEARCH_ALL):
-            type(self).searches += 1
-            return snapshot
+            type(self).asked.append(criterion)
+            return {"4", "9"} if criterion == SEARCH_ALL else {"9"}
 
+    SearchingImapSession.asked = []
     monkeypatch.setattr(mail_sync, "ImapSession", SearchingImapSession)
 
-    result = fetch_mailbox(account(), CREDENTIAL, offset=offset)
+    result = fetch_mailbox(account(), CREDENTIAL)
 
-    assert SearchingImapSession.searches == search_calls
-    assert result.all_uids == snapshot
+    assert SearchingImapSession.asked == [SEARCH_ALL, SEARCH_UNSEEN, SEARCH_FLAGGED]
+    assert result.all_uids == {"4", "9"}
+    assert result.unseen_uids == {"9"}
+    assert result.flagged_uids == {"9"}
+
+
+def test_a_bare_sync_result_claims_to_know_nothing(monkeypatch):
+    # None, not an empty set: "the server listed no unread mail" and "nobody
+    # asked" have to stay distinguishable, or apply_flag_sets would read the
+    # second as the first and mark a whole folder read.
     assert SyncResult().all_uids is None
+    assert SyncResult().unseen_uids is None
+    assert SyncResult().flagged_uids is None
 
 
 class CountingImapSession(FakeImapSession):
@@ -363,8 +371,8 @@ def counting_imap(monkeypatch):
     return CountingImapSession
 
 
-def sync(offset: int = 0) -> SyncResult:
-    return mail_sync.fetch_mailbox(account(), CREDENTIAL, offset=offset)
+def sync() -> SyncResult:
+    return mail_sync.fetch_mailbox(account(), CREDENTIAL)
 
 
 def test_every_role_folder_but_the_fetched_one_is_counted(counting_imap):
@@ -385,13 +393,6 @@ def test_a_folder_that_refuses_a_count_does_not_fail_the_sync(counting_imap):
     counting_imap.mailboxes.append(MailboxInfo("Archive", "/", ""))
 
     assert sync().unread_counts == {"Archive": 7}
-
-
-def test_paging_older_mail_does_not_re_poll_the_counts(counting_imap):
-    result = sync(offset=50)
-
-    assert result.unread_counts == {}
-    assert counting_imap.asked == []
 
 
 def test_a_sync_that_opts_out_does_not_poll_the_counts(counting_imap):

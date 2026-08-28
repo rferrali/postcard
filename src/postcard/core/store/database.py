@@ -522,6 +522,64 @@ class Database:
             finally:
                 self._conn.execute("DROP TABLE prune_active_uids")
 
+    def apply_flag_sets(
+        self, folder_id: int, unseen_uids: set[str], flagged_uids: set[str]
+    ) -> int:
+        """Make a folder's read and starred state match the server's.
+
+        Takes the UIDs *carrying* each flag, so absence is meaningful: a stored
+        message whose UID is not in unseen_uids has been read somewhere else.
+        That is the whole point of reading flags this way -- one SEARCH per
+        flag describes a folder of any size, where fetching FLAGS per message
+        does not.
+
+        Only rows that actually disagree are written. A folder of fifteen
+        thousand messages is re-checked on every poll, and rewriting all of
+        them each time would churn the FTS triggers and the WAL for nothing.
+        Returns how many rows changed.
+        """
+        changed = 0
+        with self._conn:
+            self._conn.execute("CREATE TEMP TABLE flag_uids (uid TEXT PRIMARY KEY)")
+            try:
+                for column, carrying in (
+                    ("unread", unseen_uids),
+                    ("starred", flagged_uids),
+                ):
+                    self._conn.execute("DELETE FROM flag_uids")
+                    self._conn.executemany(
+                        "INSERT INTO flag_uids (uid) VALUES (?)",
+                        ((uid,) for uid in carrying),
+                    )
+                    changed += self._sync_flag(folder_id, column)
+            finally:
+                self._conn.execute("DROP TABLE flag_uids")
+        return changed
+
+    def _sync_flag(self, folder_id: int, column: str) -> int:
+        # column is one of two literals chosen above, never anything a caller
+        # or a server supplied -- there is nothing here to interpolate from
+        # outside, and the UIDs themselves are still bound as parameters.
+        set_it = self._conn.execute(
+            f"""
+            UPDATE emails SET {column} = 1
+            WHERE folder_id = ? AND {column} = 0 AND server_id IN (
+                SELECT uid FROM flag_uids
+            )
+            """,
+            (folder_id,),
+        ).rowcount
+        cleared = self._conn.execute(
+            f"""
+            UPDATE emails SET {column} = 0
+            WHERE folder_id = ? AND {column} = 1
+              AND server_id IS NOT NULL AND server_id != ''
+              AND server_id NOT IN (SELECT uid FROM flag_uids)
+            """,
+            (folder_id,),
+        ).rowcount
+        return set_it + cleared
+
     def reassign_conversations(self, folder_id: int) -> None:
         """Recompute the thread grouping for a folder and store it on each row.
 
