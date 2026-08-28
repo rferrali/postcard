@@ -316,6 +316,18 @@ class Database:
         ).fetchall()
         return [self._folder_from_row(row) for row in rows]
 
+    def get_folder(self, folder_id: int) -> Folder | None:
+        """One folder by id, read fresh.
+
+        The window caches folders by id for the sidebar, but that cache is only
+        rebuilt on a reload -- so anything acting on the mirror's own bookkeeping
+        has to come back here rather than trust a Folder it is already holding.
+        """
+        row = self._conn.execute(
+            "SELECT * FROM folders WHERE id = ?", (folder_id,)
+        ).fetchone()
+        return self._folder_from_row(row) if row else None
+
     def get_folder_by_name(self, account_id: int, name: str) -> Folder | None:
         row = self._conn.execute(
             "SELECT * FROM folders WHERE account_id = ? AND name = ?",
@@ -363,6 +375,19 @@ class Database:
         self._conn.execute(
             "UPDATE folders SET uid_validity = ?, server_total = ? WHERE id = ?",
             (uid_validity, server_total, folder_id),
+        )
+        self._conn.commit()
+
+    def set_folder_uid_validity(self, folder_id: int, uid_validity: str) -> None:
+        """Record the incarnation a plain SELECT reported.
+
+        Separate from set_folder_inventory because an ordinary sync learns the
+        UIDVALIDITY without learning how much the mailbox holds, and writing a
+        guess for server_total there would make the progress line lie.
+        """
+        self._conn.execute(
+            "UPDATE folders SET uid_validity = ? WHERE id = ?",
+            (uid_validity, folder_id),
         )
         self._conn.commit()
 

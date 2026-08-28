@@ -22,7 +22,7 @@ from .accounts_dialog import PostcardAccountsDialog
 from .avatar_loader import AvatarLoader
 from .composer_window import PostcardComposerWindow, composer_for_mailto
 from .conversation_row import ConversationRow
-from .core import compose, secrets
+from .core import backfill, compose, secrets
 from .core.mime.message_parser import ParsedMessage, Unsubscribe
 from .core.models.account import Account
 from .core.models.attachment import Attachment
@@ -37,6 +37,7 @@ from .online_accounts_dialog import PostcardOnlineAccountsDialog
 from .window_types import (
     ALL_INBOXES_ID,
     FOLDER_SYNC_COOLDOWN_SECONDS,
+    LIST_REFRESH_COALESCE_MS,
     MAIL_ACTIONS,
     MOVE_UNDO_MS,
     PAGE_EMPTY,
@@ -265,11 +266,15 @@ class PostcardMainWindow(Adw.ApplicationWindow):
     # Everything the mail view runs on. Built once, before we know
     # whether there are any accounts to put in it.
     def _build_mail_models(self) -> None:
-        # Load-on-scroll paging state, keyed by folder id: how many of the
-        # newest messages we've paged through (also the next page's offset),
-        # and whether older messages remain on the server.
-        self._loaded_counts: dict[int, int] = {}
-        self._folders_with_more_mail: dict[int, bool] = {}
+        # The UID set the server last reported for a folder, kept only while
+        # that folder is being backfilled: every batch subtracts what is stored
+        # from it, and re-SEARCHing per batch would be a round trip each time.
+        self._inventories: dict[int, set[str]] = {}
+        # Accounts with a backfill step in flight. One at a time per account,
+        # so a step and the one that follows it can never overlap.
+        self._backfilling_account_ids: set[int] = set()
+        # Pending coalesced list rebuild, 0 when none is scheduled.
+        self._list_refresh_id: int = 0
         # When each folder was last synced, so revisiting one doesn't refetch.
         self._folder_sync_times: dict[int, float] = {}
         # Unread counts the server last reported for the folders we don't
@@ -1582,8 +1587,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         # inherits the old one's badge, cooldown and paging state.
         live_ids = {folder.id for folder in folders} | {ALL_INBOXES_ID}
         for cache in (
-            self._loaded_counts,
-            self._folders_with_more_mail,
+            self._inventories,
             self._folder_sync_times,
             self._remote_unread_counts,
         ):
@@ -1776,24 +1780,20 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         self.conversation_list.set_model(self._selection)
         self.conversation_list.set_factory(self._build_conversation_factory())
 
-    # Scrolling to the bottom pulls the next-older page for every folder on
-    # screen that the last sync said has more to fetch, each at its own offset.
+    # Reaching the bottom no longer fetches a page of its own: the backfill is
+    # already walking every folder from its newest message down, and paging
+    # here as well would fetch the same UIDs twice. All this does is prod the
+    # queue, which next_folder orders by what is on screen -- so scrolling to
+    # the end of a folder moves it to the front of the mirror's work.
     def _on_list_edge_reached(
         self, _scroller: Gtk.ScrolledWindow, pos: Gtk.PositionType
     ) -> None:
         if pos != Gtk.PositionType.BOTTOM or not self._is_online:
             return
-        if self._is_view_syncing():
-            return
         for folder in self._view_folders():
-            if not self._folders_with_more_mail.get(folder.id, False):
-                continue
-            self._start_sync(
-                self._accounts[folder.account_id],
-                in_background=True,
-                folder_name=folder.name,
-                offset=self._loaded_counts.get(folder.id, 0),
-            )
+            account = self._accounts.get(folder.account_id)
+            if account is not None:
+                self._start_backfill(account)
 
     # (position, n_items) come from the signal; we just re-read the current
     # selection, so the parameters are ignored.
@@ -2309,7 +2309,6 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         account: Account,
         in_background: bool = False,
         folder_name: str | None = None,
-        offset: int = 0,
         should_count_unread: bool = True,
     ) -> None:
         # Don't pile background syncs (folder clicks, the poll timer) on top of
@@ -2322,7 +2321,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             self.conversation_stack.set_visible_child_name(PAGE_LOADING)
         thread = threading.Thread(
             target=self._sync_worker,
-            args=(account, folder_name, offset, should_count_unread),
+            args=(account, folder_name, should_count_unread),
             daemon=True,
         )
         thread.start()
@@ -2362,7 +2361,6 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         self,
         account: Account,
         folder_name: str | None,
-        offset: int = 0,
         should_count_unread: bool = True,
     ) -> None:
         credential = secrets.credential_for(account)
@@ -2381,16 +2379,14 @@ class PostcardMainWindow(Adw.ApplicationWindow):
                 account,
                 credential,
                 folder_name,
-                offset=offset,
                 should_count_unread=should_count_unread,
             )
         except Exception as error:
             logger.exception(
-                "sync failed for %s on %s (folder %s, offset %d)",
+                "sync failed for %s on %s (folder %s)",
                 account.email,
                 account.imap_host,
                 folder_name or "inbox",
-                offset,
             )
             is_auth_failure, message = errors.classify(error, account.imap_host)
             GLib.idle_add(self._on_sync_error, account, is_auth_failure, message)
@@ -2444,6 +2440,11 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         target = self._db.get_or_create_folder(
             account.id, result.folder, mail_sync.icon_for_folder(result.folder)
         )
+        # Before a single row is written against these UIDs: if the mailbox has
+        # been reissued, everything already stored under the old ones is about
+        # to be filed beside mail it has nothing to do with.
+        self._reset_if_reissued(target, result.uid_validity)
+
         new_messages: list[mail_sync.MessageHeader] = []
         for message in result.messages:
             if (target.id, message.uid) in self._move_tombstones:
@@ -2465,13 +2466,6 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             [address for message in result.messages for address in message.addresses]
         )
 
-        # Update paging state: track the deepest page loaded (max() so a
-        # newest-page poll never forgets how far the user has scrolled back),
-        # and offer "more" only while messages remain beyond it.
-        reached = result.offset + len(result.messages)
-        loaded = min(result.exists, max(self._loaded_counts.get(target.id, 0), reached))
-        self._loaded_counts[target.id] = loaded
-        self._folders_with_more_mail[target.id] = result.exists > loaded
         self._folder_sync_times[target.id] = time.monotonic()
 
         arrived_elsewhere = self._apply_unread_counts(account, result.unread_counts)
@@ -2481,6 +2475,9 @@ class PostcardMainWindow(Adw.ApplicationWindow):
         self.connection_banner.set_revealed(False)
 
         self._notify_arrivals(account.id, new_messages, target.id, arrived_elsewhere)
+        # The mirror pauses while a foreground sync is in flight for an
+        # account, so every sync has to hand it back its turn.
+        self._start_backfill(account)
         return False
 
     # Notification ids carry the account: every account syncs on the same tick,
@@ -2650,3 +2647,248 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             folder.account_id in self._syncing_account_ids
             for folder in self._view_folders()
         )
+
+    # --- the background mirror --------------------------------------------
+
+    # Filling every folder in, newest message first, on a connection of its
+    # own. One step per callback rather than a loop on a thread: a worker may
+    # only do network, so every decision between two steps -- which folder,
+    # which UIDs, whether there is anything left to do -- has to be made here.
+    def _start_backfill(self, account: Account) -> None:
+        """Take the next step of this account's backfill, if it has one."""
+        if not self._is_online or self._is_stale(account):
+            return
+        # One step at a time per account: the step decides what the next one
+        # fetches, so two in flight would both fetch what the other is storing.
+        if account.id in self._backfilling_account_ids:
+            return
+        # Never beside a foreground sync for the same account. That sync prunes
+        # against a UID snapshot taken before this batch would land, and would
+        # delete what the batch just wrote. _on_sync_done hands the turn back.
+        if account.id in self._syncing_account_ids:
+            return
+
+        # Folders that turn out to be finished are settled here rather than in
+        # a round trip: knowing one is done costs a database read, not a fetch.
+        while True:
+            state = backfill.next_folder(
+                self._backfill_states(account), self._view_folder_ids()
+            )
+            if state is None:
+                return
+            if state.folder_id not in self._inventories:
+                self._run_backfill_step(account, state, uids=None)
+                return
+            uids = backfill.next_batch(
+                self._inventories[state.folder_id],
+                self._db.server_uids_in_folder(state.folder_id),
+                size=mail_sync.BACKFILL_BATCH,
+            )
+            if uids:
+                self._run_backfill_step(account, state, uids=uids)
+                return
+            self._finish_backfill_folder(state)
+
+    def _backfill_states(self, account: Account) -> list[backfill.FolderState]:
+        """Every folder of an account, as the scheduler wants to see it.
+
+        The counts are left at their defaults: next_folder reads neither, and
+        counting the rows of every folder on every step -- tens of thousands
+        each, dozens of folders -- would cost more than the fetch it schedules.
+        Outbox is ours, not the server's, and has nothing to mirror.
+        """
+        return [
+            backfill.FolderState(
+                folder_id=folder.id,
+                account_id=folder.account_id,
+                name=folder.name,
+                role=mail_sync.role_for_folder(folder.name),
+                is_backfilled=folder.is_backfilled,
+            )
+            for folder in self._db.folders_for_account(account.id)
+            if folder.name != mail_sync.OUTBOX_FOLDER
+        ]
+
+    def _view_folder_ids(self) -> set[int]:
+        return {folder.id for folder in self._view_folders()}
+
+    def _run_backfill_step(
+        self, account: Account, state: backfill.FolderState, uids: list[str] | None
+    ) -> None:
+        """Send one step to a worker: an inventory when uids is None, else a
+        batch of exactly those UIDs."""
+        self._backfilling_account_ids.add(account.id)
+        thread = threading.Thread(
+            target=self._backfill_worker,
+            args=(account, state.folder_id, state.name, uids),
+            daemon=True,
+        )
+        thread.start()
+
+    # Runs on the worker thread: network only, no Gtk/database access.
+    def _backfill_worker(
+        self,
+        account: Account,
+        folder_id: int,
+        folder_name: str,
+        uids: list[str] | None,
+    ) -> None:
+        credential = secrets.credential_for(account)
+        if credential is None:
+            logger.warning("could not sign in to account %s", account.email)
+            GLib.idle_add(self._on_backfill_failed, account)
+            return
+        try:
+            if uids is None:
+                found = mail_sync.fetch_inventory(account, credential, folder_name)
+            else:
+                found = mail_sync.fetch_backfill_batch(
+                    account, credential, folder_name, uids
+                )
+        except Exception:
+            # Logged, never surfaced: nobody asked for this, and a banner for
+            # background work the user cannot act on is just noise. The next
+            # sync tick starts the chain again.
+            logger.warning(
+                "could not fill in %s on %s (account %s)",
+                folder_name,
+                account.imap_host,
+                account.email,
+                exc_info=True,
+            )
+            GLib.idle_add(self._on_backfill_failed, account)
+            return
+        GLib.idle_add(self._on_backfill_done, account, folder_id, found)
+
+    def _on_backfill_failed(self, account: Account) -> bool:
+        # Deliberately does not restart the chain: a folder that just failed
+        # would fail again immediately, and a tight retry loop against a server
+        # having a bad day is worse than waiting for the next tick.
+        self._backfilling_account_ids.discard(account.id)
+        return False
+
+    # Back on the main thread: safe to touch the database and widgets.
+    def _on_backfill_done(
+        self,
+        account: Account,
+        folder_id: int,
+        found: mail_sync.FolderInventory | mail_sync.BackfillBatch,
+    ) -> bool:
+        self._backfilling_account_ids.discard(account.id)
+        if self._is_stale(account):
+            return False
+        # Read fresh rather than taken from _folders_by_id, which is only
+        # rebuilt on a reload: the step before this one wrote the very
+        # uid_validity the batch below is about to be checked against.
+        # None means the folder was pruned while the step was in flight, and
+        # storing against it would recreate the row.
+        folder = self._db.get_folder(folder_id)
+        if folder is None:
+            self._inventories.pop(folder_id, None)
+            return False
+
+        if isinstance(found, mail_sync.FolderInventory):
+            self._store_inventory(folder, found)
+        else:
+            self._store_backfill_batch(folder, found)
+        self._start_backfill(account)
+        return False
+
+    def _store_inventory(
+        self, folder: Folder, inventory: mail_sync.FolderInventory
+    ) -> None:
+        """File what the server says this folder holds, and act on it.
+
+        The same UID set answers both of the mirror's questions, so the
+        deletions are applied here rather than costing a SEARCH of their own.
+        """
+        self._reset_if_reissued(folder, inventory.uid_validity)
+        self._db.set_folder_inventory(
+            folder.id, inventory.uid_validity, inventory.total
+        )
+        self._inventories[folder.id] = inventory.uids
+        # Not while a move is still settling: the tombstoned UIDs are ones we
+        # have already removed locally and are waiting on the server to lose,
+        # and _confirm_move_tombstones is the thing that decides they are gone.
+        if not any(held == folder.id for held, _ in self._move_tombstones):
+            self._db.prune_stale_emails(folder.id, inventory.uids)
+        self._schedule_list_refresh()
+
+    def _store_backfill_batch(
+        self, folder: Folder, batch: mail_sync.BackfillBatch
+    ) -> None:
+        # The mailbox changed incarnation between the inventory and this batch,
+        # so these UIDs no longer name the messages we asked for. Drop the
+        # cached inventory and let the next step take a fresh one.
+        if batch.uid_validity != folder.uid_validity:
+            self._inventories.pop(folder.id, None)
+            return
+
+        for message in batch.messages:
+            # A message we have already moved away locally: re-storing it would
+            # put it back in the folder the user just emptied it out of.
+            if (folder.id, message.uid) in self._move_tombstones:
+                continue
+            self._db.save_incoming_email(folder.id, message)
+        self._db.save_contacts(
+            [address for message in batch.messages for address in message.addresses]
+        )
+        # Threading is deliberately not run here -- see _finish_backfill_folder.
+        self._schedule_list_refresh()
+
+    def _finish_backfill_folder(self, state: backfill.FolderState) -> None:
+        """Every message the server lists for this folder is now stored."""
+        self._db.set_folder_backfilled(state.folder_id, True)
+        self._inventories.pop(state.folder_id, None)
+        # The one re-thread for the whole folder, and the reason batches skip
+        # it: reassign_conversations walks every message in the folder, so
+        # running it per batch is quadratic in the size of the mailbox. Safe to
+        # defer because backfill only ever adds *older* mail, which cannot
+        # change any existing thread's newest message and so cannot reorder the
+        # list -- at worst two threads that belong together show separately
+        # until this runs.
+        self._db.reassign_conversations(state.folder_id)
+        self._schedule_list_refresh()
+        logger.debug("filled in %s", state.name)
+
+    def _reset_if_reissued(self, folder: Folder, uid_validity: str) -> bool:
+        """Throw a folder's mail away if the server reissued its UIDs.
+
+        Only on positive evidence -- a stored value, a reported value, and the
+        two differing. Either one missing means "don't know", which is never
+        grounds for deleting mail: see ImapSession._uid_validity, where a reply
+        we could not parse deliberately comes back empty.
+        """
+        if not uid_validity or not folder.uid_validity:
+            return False
+        if uid_validity == folder.uid_validity:
+            return False
+        logger.info(
+            "UIDVALIDITY of %s changed from %s to %s: refetching the folder",
+            folder.name,
+            folder.uid_validity,
+            uid_validity,
+        )
+        self._db.reset_folder_mirror(folder.id, uid_validity)
+        self._inventories.pop(folder.id, None)
+        return True
+
+    # A batch lands every couple of seconds and every refresh rebuilds the
+    # whole conversation list, so they are coalesced onto one timer rather than
+    # run per batch -- otherwise the list fights the user's scrolling for as
+    # long as the mirror takes to fill.
+    def _schedule_list_refresh(self) -> None:
+        if self._list_refresh_id:
+            return
+        self._list_refresh_id = GLib.timeout_add(
+            LIST_REFRESH_COALESCE_MS, self._on_list_refresh_due
+        )
+
+    def _on_list_refresh_due(self) -> bool:
+        self._list_refresh_id = 0
+        if self._current_folder is None:
+            return False
+        selected = self._selected_conversation()
+        self._reload_folders()
+        self._refresh_conversations(keep_id=selected.id if selected else None)
+        return False

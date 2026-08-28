@@ -40,6 +40,12 @@ class FolderState:
     A snapshot taken on the main thread and handed over, never a live Folder:
     the scheduler runs while the database is being written to, and every field
     here is one the write would change.
+
+    The two counts carry defaults because scheduling and reporting want
+    different halves of this. next_folder reads only the first five; progress
+    reads only the last two. Counting the rows of every folder on every step,
+    to fill a field the step will not look at, costs more than the fetch it is
+    deciding -- so a caller that is only scheduling leaves them out.
     """
 
     folder_id: int
@@ -47,8 +53,8 @@ class FolderState:
     name: str
     role: FolderRole
     is_backfilled: bool
-    local_count: int
-    server_total: int
+    local_count: int = 0
+    server_total: int = UNKNOWN_TOTAL
 
 
 @dataclass(frozen=True, slots=True)

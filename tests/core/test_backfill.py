@@ -167,3 +167,27 @@ def test_a_folder_with_nothing_to_report_is_left_out_of_the_sum():
 @pytest.mark.parametrize("states", [[], [state(server_total=UNKNOWN_TOTAL)]])
 def test_combined_progress_reports_nothing_when_no_folder_can(states):
     assert combined_progress(states) is None
+
+
+def test_scheduling_does_not_depend_on_the_counts():
+    # next_folder reads neither, so a caller that is only scheduling can leave
+    # them out rather than counting the rows of every folder on every step.
+    bare = FolderState(
+        folder_id=1,
+        account_id=1,
+        name="INBOX",
+        role=FolderRole.INBOX,
+        is_backfilled=False,
+    )
+    counted = FolderState(
+        folder_id=2,
+        account_id=1,
+        name="Archive",
+        role=FolderRole.ARCHIVE,
+        is_backfilled=False,
+        local_count=9999,
+        server_total=9999,
+    )
+
+    assert next_folder([counted, bare]) is bare
+    assert progress(bare) is None

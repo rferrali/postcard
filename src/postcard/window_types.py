@@ -19,6 +19,14 @@ MOVE_UNDO_MS = 5000
 # Wait for typing to settle before running a search over FTS.
 SEARCH_DEBOUNCE_MS = 200
 
+# How long backfilled mail may sit unshown before the list is rebuilt.
+# A batch lands every couple of seconds and every refresh rebuilds the whole
+# conversation list, so they are coalesced onto one timer -- run per batch, the
+# list would fight the user's scrolling for as long as the mirror takes to
+# fill. Long enough to absorb several batches, short enough that mail appearing
+# still reads as the app keeping up rather than as a stall.
+LIST_REFRESH_COALESCE_MS = 1500
+
 # How long a folder counts as freshly synced. Opening one costs a connection,
 # a login and a header fetch, which clicking between two folders would
 # otherwise pay for on every visit.
