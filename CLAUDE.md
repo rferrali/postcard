@@ -65,9 +65,10 @@ Two layers, and the boundary matters:
 | actions | read/unread, star, the flag worker, row context menu |
 | move | archive/trash/move and the undo window |
 | folders | the folder sidebar tree, rows, selection |
-| list | the conversation list, search, scroll paging |
+| list | the conversation list, search |
 | reader | the reading pane, message bodies, attachments |
 | sync | syncing, the Outbox, the connection banner |
+| mirror | the background backfill: scheduling, inventories, batches |
 
 `window_types.py` holds the constants and frozen records the window shares with
 `preferences_dialog.py`; it stays a separate module for that reason.
@@ -83,12 +84,15 @@ rather than starting a `window_*.py` module for it.
 
 ### Threading model (critical)
 
-**All network I/O runs on a `threading.Thread(daemon=True)`; results are marshalled back to the main thread with `GLib.idle_add`.** The worker function does network only — it must never touch the database or GTK widgets, and that includes reading `self._account`: resolve that on the main thread and pass it in. Credentials are the exception, and deliberately so: `secrets.credential_for` blocks on IPC, and for a GNOME Online Account that can mean a token refresh over the network, so it is called *inside* the worker. Both backends (libsecret, GOA over D-Bus) are thread-safe and touch neither the database nor GTK. The `_on_*` callback that `idle_add` schedules runs on the main loop and is the only place that mutates the DB or UI. Follow this pattern for any new network action (see `_start_sync`/`_sync_worker`/`_on_sync_done` in `window.py`). Hand the worker a frozen snapshot rather than a live object the main thread might mutate — `FlagChange` and `BodyRequest` in `window_types.py` are the examples. IMAP connections are pooled one per account by `mail_sync._pooled_session` — use it
+**All network I/O runs on a `threading.Thread(daemon=True)`; results are marshalled back to the main thread with `GLib.idle_add`.** The worker function does network only — it must never touch the database or GTK widgets, and that includes reading `self._account`: resolve that on the main thread and pass it in. Credentials are the exception, and deliberately so: `secrets.credential_for` blocks on IPC, and for a GNOME Online Account that can mean a token refresh over the network, so it is called *inside* the worker. Both backends (libsecret, GOA over D-Bus) are thread-safe and touch neither the database nor GTK. The `_on_*` callback that `idle_add` schedules runs on the main loop and is the only place that mutates the DB or UI. Follow this pattern for any new network action (see `_start_sync`/`_sync_worker`/`_on_sync_done` in `window.py`). Hand the worker a frozen snapshot rather than a live object the main thread might mutate — `FlagChange` and `BodyRequest` in `window_types.py` are the examples. IMAP connections are pooled by `mail_sync._pooled_session` — use it
 rather than building an `ImapSession`. An operation holds the connection for its whole
 run (imaplib is not re-entrant); one that arrives while it is busy opens its own rather
 than queueing behind a sync, so a click never waits on a background sync. Every
 operation must still `select()` its own mailbox, since a pooled session carries the last
-one. `close_sessions()` drops connections — on account removal, on going offline, and
+one. There are two pools per account, keyed by `mail_sync.Pool`: `FOREGROUND` for anything
+the user is waiting on, and `BACKFILL` for the mirror filling itself in. They are separate
+precisely because imaplib is not re-entrant — sharing one would put every click behind
+whichever bulk batch was in flight. `close_sessions()` drops connections — on account removal, on going offline, and
 after a failure a caller swallowed rather than raising (see `move_messages`), since the
 pool can only discard what it sees fail. SMTP stays per-operation.
 
@@ -104,10 +108,54 @@ UI is authored in `src/ui/*.blp` (Blueprint). At build time meson runs `blueprin
 
 - SQLite at `$XDG_DATA_HOME/postcard/postcard.db`, created/migrated in `Database._create_tables`. Full-text search uses an FTS5 virtual table (`emails_fts`) kept in sync via triggers; search goes through `search_conversations`.
 - **Conversation threading:** `core/threader.py` union-finds emails by Message-ID / In-Reply-To / References with a normalized-subject fallback; the conversation id is the smallest email id in the group. `Database.reassign_conversations` recomputes and persists it after each sync.
-- Message ordering uses the IMAP UID (`server_id`), **not** the local autoincrement id, because load-on-scroll backfill assigns newer local ids to older mail (see `_arrival_key`).
-- Folders mirror the server list each sync (`prune_folders`), keeping only the local `Outbox`. Folder role/icon/display-name classification lives in `mail_sync.py` (`role_for_folder`, `icon_for_folder`, `display_name_for_folder`) — matched by name substring, tolerant of casing and Gmail's `[Gmail]/` prefixes. `role_for_folder` returns a `FolderRole` `StrEnum`; compare against its members rather than bare strings, and note that both `Archive` and Gmail's `All Mail` classify as `ARCHIVE`, which `_folder_with_role` breaks in favour of a real `Archive` folder.
+- Message ordering uses the IMAP UID (`server_id`), **not** the local autoincrement id, because the background mirror fetches older mail later and so gives it *newer* local ids (see `_arrival_key`).
+- Folders mirror the server list each sync (`prune_folders`), keeping only the local `Outbox`. Folder role/icon/display-name classification lives in `mail_sync.py` (`role_for_folder`, `icon_for_folder`, `display_name_for_folder`) — matched by name substring, tolerant of casing and Gmail's `[Gmail]/` prefixes. `role_for_folder` returns a `FolderRole` `StrEnum`, which lives in `core/models/folder.py` and is re-exported from `mail_sync` — `core/backfill.py` orders folders by it and `core/` cannot import upwards, the same reason `MessageHeader` sits there. Compare against its members rather than bare strings, and note that both `Archive` and Gmail's `All Mail` classify as `ARCHIVE`, which `_folder_with_role` breaks in favour of a real `Archive` folder.
 - Settings are GSettings, schema `in.gxanshu.postcard` in `data/*.gschema.xml` (sync interval, notifications, remote-image loading, signature, window geometry). Add keys there before reading them.
 - Passwords are stored in the system keyring via libsecret (`core/secrets.py`), never in the DB.
+
+### The local mirror
+
+Every folder's **headers** are backfilled in the background, newest message first,
+and then kept current. Bodies are not: they are fetched on read and cached. Measured on a
+26,620-message account, a mirrored message costs ~800 bytes of database
+(row + FTS + indexes) against a ~230 KB average raw body — so headers are tens
+of megabytes where bodies would be gigabytes, and search only indexes
+`sender`/`subject`/`preview` anyway. Note that `preview` is empty for
+everything the sync stores — nothing extracts body text into it — so populating it
+is the prerequisite for body search, not fetching bodies.
+
+The unit of truth is the UID set. One `UID SEARCH ALL` per folder says what the
+server holds; subtracting what is stored says what is still owed, and the reverse
+says what has been deleted. **Nothing tracks an offset or a cursor**, which is why a
+restart, mail arriving mid-backfill, or an expunge renumbering the mailbox cannot
+leave it stale — the sequence-number paging this replaced could not survive any of
+those.
+
+- Policy is `core/backfill.py`: pure, no GTK/sockets/database, so "which folder
+  next" and "which UIDs next" are unit-tested. Ordering is folder-in-view first,
+  then role order, then id.
+- Round trips are `mail_sync.fetch_inventory` / `fetch_backfill_batch`, on the
+  `Pool.BACKFILL` connection.
+- The chain that drives them is the mirror section of `window.py` — one step per
+  `idle_add` callback, never a loop on a thread, because a worker may only do
+  network and every decision between two steps needs the database.
+- **UIDVALIDITY is load-bearing.** It is stored per folder and checked on every
+  select; a change means every stored UID now names a different message, so
+  `reset_folder_mirror` throws the folder away. Only on positive evidence — an
+  unreadable value reads as "don't know", never as "changed".
+- `folders.is_backfilled` expires after `FOLDER_REVALIDATE_SECONDS`. That *is*
+  revalidation: re-running the inventory prunes what the server dropped and queues
+  what it gained, so there is no second code path.
+- Flags come from `UID SEARCH UNSEEN` / `FLAGGED` and `Database.apply_flag_sets`,
+  which writes only rows that disagree. This server advertises neither CONDSTORE
+  nor QRESYNC, so a `FETCH 1:* (FLAGS)` is the alternative and costs megabytes.
+- `reassign_conversations` is deliberately **not** run per batch — it walks every
+  message in the folder, so per batch it is quadratic. It runs once on completion.
+  Safe to defer because backfill only adds *older* mail, which cannot change a
+  thread's newest message and so cannot reorder the list.
+- The backfill never runs beside a foreground sync for the same account (that
+  sync's prune would delete what a batch just wrote), and pauses on a metered
+  connection.
 
 ### Credentials come from one of two places
 
