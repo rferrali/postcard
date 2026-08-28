@@ -472,6 +472,22 @@ class Database:
         ).fetchall()
         return {row["server_id"] for row in rows}
 
+    def has_unfilled_folders(self, folder_ids: Sequence[int]) -> bool:
+        """Whether any of these folders is still being mirrored from the server.
+
+        Asked of the folders being searched rather than of the account: search
+        is scoped to what is on screen, so a half-filled Archive says nothing
+        about whether a search of the inbox could be missing something.
+        """
+        if not folder_ids:
+            return False
+        places = ",".join("?" * len(folder_ids))
+        row = self._conn.execute(
+            f"SELECT 1 FROM folders WHERE id IN ({places}) AND is_backfilled = 0",
+            tuple(folder_ids),
+        ).fetchone()
+        return row is not None
+
     def count_emails_in_folder(self, folder_id: int) -> int:
         row = self._conn.execute(
             "SELECT COUNT(*) AS n FROM emails WHERE folder_id = ?", (folder_id,)

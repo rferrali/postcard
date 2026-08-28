@@ -45,6 +45,7 @@ from .window_types import (
     PAGE_LOADING,
     PAGE_MAIL,
     PAGE_NO_ACCOUNT,
+    PAGE_NO_RESULTS,
     REPLY_FORWARD_ACTIONS,
     SEARCH_DEBOUNCE_MS,
     SECONDS_PER_MINUTE,
@@ -112,6 +113,7 @@ class PostcardMainWindow(Adw.ApplicationWindow):
     conversation_list: Gtk.ListView = Gtk.Template.Child()
     conversation_scroller: Gtk.ScrolledWindow = Gtk.Template.Child()
     conversation_stack: Gtk.Stack = Gtk.Template.Child()
+    no_results_page: Adw.StatusPage = Gtk.Template.Child()
     reader_stack: Gtk.Stack = Gtk.Template.Child()
     reader_subject: Gtk.Label = Gtk.Template.Child()
     thread_box: Gtk.Box = Gtk.Template.Child()
@@ -1722,13 +1724,52 @@ class PostcardMainWindow(Adw.ApplicationWindow):
             self._selection_update_in_progress = False
 
     def _show_list_or_placeholder(self) -> None:
+        query = self.search_entry.get_text().strip()
         if self._conversation_store.get_n_items() > 0:
             page = PAGE_LIST
         elif self._is_view_syncing():
             page = PAGE_LOADING
+        elif query:
+            # A search that matched nothing is not an empty folder, which is
+            # what this used to claim -- and while the mirror is still filling
+            # in, it is not even a complete answer.
+            self._describe_empty_search(query)
+            page = PAGE_NO_RESULTS
         else:
             page = PAGE_EMPTY
         self.conversation_stack.set_visible_child_name(page)
+
+    def _describe_empty_search(self, query: str) -> None:
+        """Say why a search found nothing, and whether that answer is final.
+
+        Search only covers what has been fetched, so while a folder on screen
+        is still being mirrored the honest answer is "nothing yet". The caveat
+        disappears for good once the folders are filled -- there is no timer
+        and no counter, because after the first fill there is nothing to say.
+        """
+        if self._is_view_incomplete():
+            text = _(
+                "Nothing matches “{query}” in the mail fetched so far. "
+                "Postcard is still fetching older messages."
+            )
+        else:
+            text = _("Nothing matches “{query}”.")
+        self.no_results_page.set_description(text.format(query=query))
+
+    def _is_view_incomplete(self) -> bool:
+        """Whether the folders being searched are still being mirrored.
+
+        Outbox is ours rather than the server's and has nothing to mirror, so
+        it never counts as outstanding -- it would otherwise make every search
+        of it carry a caveat that could never come true.
+        """
+        return self._db.has_unfilled_folders(
+            [
+                folder.id
+                for folder in self._view_folders()
+                if folder.name != mail_sync.OUTBOX_FOLDER
+            ]
+        )
 
     @staticmethod
     def _restore_scroll(vadjustment: Gtk.Adjustment | None, position: float) -> None:

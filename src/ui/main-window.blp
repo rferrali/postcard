@@ -171,6 +171,18 @@ template $PostcardMainWindow: Adw.ApplicationWindow {
                       };
                     }
 
+                    // Distinct from "empty": a search that matched nothing is
+                    // not a folder with nothing in it. The description is set
+                    // from window.py, which names the query and says so when
+                    // the folder is still being filled in from the server.
+                    StackPage {
+                      name: "no-results";
+                      child: Adw.StatusPage no_results_page {
+                        icon-name: "system-search-symbolic";
+                        title: _("No Results");
+                      };
+                    }
+
                     StackPage {
                       name: "loading";
                       child: Adw.StatusPage {

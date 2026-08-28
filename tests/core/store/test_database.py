@@ -694,3 +694,31 @@ def test_resetting_one_folder_leaves_another_alone(db, folder):
 
     assert db.count_emails_in_folder(folder.id) == 0
     assert db.count_emails_in_folder(other.id) == 1
+
+
+def test_a_folder_still_being_mirrored_is_reported_as_unfilled(db, folder):
+    assert db.has_unfilled_folders([folder.id]) is True
+
+    db.set_folder_backfilled(folder.id, True)
+
+    assert db.has_unfilled_folders([folder.id]) is False
+
+
+def test_one_unfilled_folder_among_several_is_enough(db, folder):
+    other = db.get_or_create_folder(folder.account_id, "Archive")
+    db.set_folder_backfilled(folder.id, True)
+
+    assert db.has_unfilled_folders([folder.id, other.id]) is True
+
+
+def test_folders_nobody_asked_about_do_not_count(db, folder):
+    # Search is scoped to the folders on screen, so a half-filled Archive says
+    # nothing about whether a search of the inbox could be missing something.
+    db.get_or_create_folder(folder.account_id, "Archive")
+    db.set_folder_backfilled(folder.id, True)
+
+    assert db.has_unfilled_folders([folder.id]) is False
+
+
+def test_asking_about_no_folders_is_not_an_error(db):
+    assert db.has_unfilled_folders([]) is False
